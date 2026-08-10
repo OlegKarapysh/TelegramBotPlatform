@@ -7,3 +7,5 @@ global using Microsoft.Extensions.Options;
 global using TelegramBotPlatform.Persistence.Entities;
 global using TelegramBotPlatform.Persistence.Repositories;
 global using TelegramBotPlatform.Public.Bots;
+global using TelegramBotPlatform.Public.Data;
+global using TelegramBotPlatform.Public.Models;

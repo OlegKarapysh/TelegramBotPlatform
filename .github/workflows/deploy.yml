@@ -29,8 +29,42 @@ jobs:
       - name: Test
         run: dotnet test --solution TelegramBotPlatform.slnx
 
+  # The four bot-store properties that are PostgreSQL's own and cannot be observed on any in-process engine:
+  # permission-based isolation, the platform schema being revoked, runtime DDL refused by privilege, and a fleet
+  # upgrade being genuinely one transaction. The suite above skips them (correctly — it must pass with no
+  # database server at all); this job is the only thing that runs them, and GitHub-hosted runners already
+  # provide Docker, so it costs no infrastructure. Drop this job and those four go unverified in CI.
+  test-postgres:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: tbp_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Restore
+        run: dotnet restore TelegramBotPlatform.slnx
+      - name: Build (Release, warnings-as-errors)
+        run: dotnet build TelegramBotPlatform.slnx -c Release --no-restore
+      - name: Test against real PostgreSQL
+        env:
+          TBP_TEST_POSTGRES: Host=localhost;Port=5432;Database=tbp_test;Username=postgres;Password=postgres
+        run: dotnet test --project src/TelegramBotPlatform.IntegrationTests/TelegramBotPlatform.IntegrationTests.csproj
+
   build-and-push:
-    needs: test # tests gate the deploy (FR-014)
+    needs: [test, test-postgres] # both suites gate the deploy (FR-014)
     # ARM runner so the arm64 image builds natively. Fargate runs ARM64 (Graviton) because it is ~20%
     # cheaper than x86; cross-building under QEMU on an x64 runner works but takes many times longer
     # for a .NET publish. If ARM runners are unavailable on your plan, either switch this to

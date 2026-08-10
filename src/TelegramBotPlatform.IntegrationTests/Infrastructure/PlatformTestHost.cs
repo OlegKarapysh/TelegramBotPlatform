@@ -6,8 +6,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
 using Telegram.Bot.Requests;
 using TelegramBotPlatform.Persistence;
 using TelegramBotPlatform.Public;
@@ -20,17 +20,21 @@ namespace TelegramBotPlatform.IntegrationTests.Infrastructure;
 /// composition root, the startup ordering, the MassTransit bus, the endpoint routing and the DI graph
 /// under test are the ones that ship.
 /// <para>
-/// Three things are substituted, all of them at the edges: Telegram (see
-/// <see cref="RecordingTelegramBotClient"/> and <see cref="ScriptedTokenValidator"/>) and Postgres, which
-/// becomes an in-memory database. Everything in between — admin API, auth filter, supervisor, catalog,
-/// behavior-extension service, the collectible-<c>AssemblyLoadContext</c> loader, the filesystem extension
-/// store, Data Protection and the EF registry — is production code.
+/// Five things are substituted, all of them at the edges: Telegram (see
+/// <see cref="RecordingTelegramBotClient"/> and <see cref="ScriptedTokenValidator"/>), Postgres, which
+/// becomes an in-memory database, the model provider (see <see cref="ScriptedModelProvider"/>), and the bot
+/// store engine (see <see cref="SqliteBotStoreProvider"/> — a real SQL engine rather than a stand-in, because
+/// a store defined by running scripts cannot exist on the in-memory provider at all).
+/// Everything in between — admin API, auth filter, supervisor, catalog, behavior-extension service, the
+/// collectible-<c>AssemblyLoadContext</c> loader, the filesystem extension store, Data Protection, the EF
+/// registry and the whole model orchestrator above the provider port — is production code.
 /// </para>
 /// </summary>
 public sealed class PlatformTestHost : WebApplicationFactory<Program>
 {
     private readonly PlatformTestSettings _settings;
     private readonly bool _ownsPluginsDirectory;
+    private readonly bool _ownsStores;
 
     private HttpClient? _admin;
     private HttpClient? _anonymous;
@@ -39,9 +43,11 @@ public sealed class PlatformTestHost : WebApplicationFactory<Program>
     {
         _settings = settings;
         _ownsPluginsDirectory = settings.PluginsDirectory is null;
+        _ownsStores = settings.Stores is null;
 
         PluginsDirectory = settings.PluginsDirectory ?? CreateTemporaryPluginsDirectory();
         Database = settings.Database ?? new PlatformDatabase();
+        Stores = settings.Stores ?? new SqliteBotStoreProvider();
     }
 
     /// <summary>The clients the supervisor created — one per running bot, each recording its own calls.</summary>
@@ -49,6 +55,15 @@ public sealed class PlatformTestHost : WebApplicationFactory<Program>
 
     /// <summary>Stands in for Telegram's <c>getMe</c> token check. Add to <c>Rejected</c> to make a token fail.</summary>
     public ScriptedTokenValidator Tokens { get; } = new();
+
+    /// <summary>Stands in for the model provider. Script what it answers; assert on what it was asked.</summary>
+    public ScriptedModelProvider Models { get; } = new();
+
+    /// <summary>
+    /// The offline store engine — a real SQLite database per store, not a fake. <c>Stores.Faults</c> is how a
+    /// test makes storage fail or hang.
+    /// </summary>
+    public SqliteBotStoreProvider Stores { get; }
 
     /// <summary>The extension store's root on disk. Tests inspect it to confirm what was really persisted.</summary>
     public string PluginsDirectory { get; }
@@ -112,12 +127,57 @@ public sealed class PlatformTestHost : WebApplicationFactory<Program>
         await use(scope.ServiceProvider);
     }
 
+    /// <summary>
+    /// Where one bot's store lives. The admin API deliberately never reveals it, so a test that needs to break
+    /// exactly one bot's storage — rather than all of it — reads it from the catalog.
+    /// </summary>
+    public async Task<string> SchemaOf(long botId)
+    {
+        var schemaName = string.Empty;
+
+        await InScope(async services =>
+        {
+            var store = await services.GetRequiredService<IBotStoreCatalog>().ForBot(botId);
+            Assert.NotNull(store);
+            schemaName = store.SchemaName;
+        });
+
+        return schemaName;
+    }
+
+    /// <summary>Narrows every injected storage fault to this one bot's store, so containment is testable at all.</summary>
+    public async Task BreakOnly(long botId)
+    {
+        Stores.Faults.OnlyForSchemas.Clear();
+        Stores.Faults.OnlyForSchemas.Add(await SchemaOf(botId));
+    }
+
     /// <summary>Registers a bot through the admin API and returns it with its webhook already resolved.</summary>
     public async Task<HostedBot> RegisterBot(string label, string behaviorKey, string token) =>
         new(this, await Admin.RegisterBotOk(label, behaviorKey, token));
 
     /// <summary>A bot this host already knows about — how a restarted host picks up a bot it restored.</summary>
     public async Task<HostedBot> Bot(long botId) => new(this, await Admin.GetBotOk(botId));
+
+    /// <summary>Configures a bot's model through the admin API, as an operator does.</summary>
+    public async Task ConfigureModel(long botId, BotModelSettings settings) =>
+        await Admin.SetModelOk(botId, new ModelRequestBody(
+            settings.Model,
+            settings.SystemPrompt,
+            settings.Temperature,
+            settings.TopP,
+            settings.RequestsPerMinute,
+            settings.ContextCharacterLimit,
+            settings.AnswerCharacterLimit,
+            settings.AttemptTimeout,
+            settings.TotalBudget,
+            settings.MaxRetries));
+
+    /// <summary>Sets the platform-default credential through the admin API, as an operator does.</summary>
+    public Task SetPlatformCredential(string apiKey) => Admin.SetPlatformCredentialOk(apiKey);
+
+    /// <summary>Sets one bot's own credential, which takes precedence over the platform default for that bot.</summary>
+    public Task SetBotCredential(long botId, string apiKey) => Admin.SetBotCredentialOk(botId, apiKey);
 
     /// <summary>
     /// Adds a behavior to the running catalog — the same call the host makes for its own built-ins.
@@ -142,22 +202,12 @@ public sealed class PlatformTestHost : WebApplicationFactory<Program>
         // instead spawn an open-ended long-polling loop per bot).
         builder.UseEnvironment("Testing");
 
-        builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
-            new Dictionary<string, string?>
-            {
-                ["Platform:AdminApiKey"] = _settings.AdminApiKey,
-                ["Platform:WebhookBaseUrl"] = _settings.WebhookBaseUrl,
-                ["Platform:PluginsDirectory"] = PluginsDirectory,
-                ["Platform:MaxExtensionPackageBytes"] =
-                    _settings.MaxExtensionPackageBytes.ToString(CultureInfo.InvariantCulture),
-                ["Platform:ExtensionStoreStartupTimeout"] =
-                    _settings.ExtensionStoreStartupTimeout.ToString("c", CultureInfo.InvariantCulture),
-                // Unused — the context below is re-registered on the in-memory provider. Present only
-                // because PersistenceOptions is validated on start, and a host that skipped that check
-                // would not be the host that ships.
-                ["Persistence:ConnectionString"] = "Host=integration-tests;Database=unused",
-                ["Logging:LogLevel:Default"] = "Warning"
-            }));
+        builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(HostConfiguration()));
+
+        if (_settings.LoggerProvider is { } sink)
+        {
+            builder.ConfigureLogging(logging => logging.AddProvider(sink));
+        }
 
         builder.ConfigureTestServices(services =>
         {
@@ -170,12 +220,47 @@ public sealed class PlatformTestHost : WebApplicationFactory<Program>
             services.RemoveAll<IBotClientRegistry>();
             services.AddSingleton<IBotClientRegistry>(Clients);
 
+            // The fourth substitution, and the only one that is not an edge the platform would otherwise
+            // cross a network to reach a *credentialed* third party. Registered scoped rather than as the
+            // instance, so each recorded call carries the bot whose update scope made it — the bot id is
+            // ambient to the update and deliberately absent from the port's own signature.
+            services.RemoveAll<IModelProvider>();
+            services.AddScoped<IModelProvider>(serviceProvider =>
+                Models.ForBot(() => serviceProvider.GetRequiredService<IBotContext>().BotId));
+
+            // The fifth substitution, and the only one that is not a stand-in: a bot store is defined by
+            // running scripts, and the EF in-memory provider the platform schema sits on supports neither raw
+            // SQL nor transactions, so there is no offline store without a second real engine. Everything
+            // above this port — the seam, the sequencing, the limits, the classification — stays production
+            // code, which is what FR-033 asks for.
+            services.RemoveAll<IBotStoreProvider>();
+            // Wrapped so the container cannot dispose it: a shared engine has to outlive the host that borrowed
+            // it, which is the whole point of passing one in to simulate a redeploy.
+            services.AddSingleton<IBotStoreProvider>(new BorrowedStoreProvider(Stores));
+
             if (_settings.ExtensionStore is { } store)
             {
                 services.RemoveAll<IExtensionStore>();
                 services.AddSingleton(store);
             }
         });
+    }
+
+    public override async ValueTask DisposeAsync()
+    {
+        await base.DisposeAsync();
+
+        // Only the engine this host made. A borrowed one belongs to the test, which is holding it open across
+        // two hosts precisely so the stores survive between them.
+        if (_ownsStores)
+        {
+            await Stores.DisposeAsync();
+        }
+
+        if (_ownsPluginsDirectory)
+        {
+            DeletePluginsDirectory();
+        }
     }
 
     protected override void Dispose(bool disposing)
@@ -186,6 +271,75 @@ public sealed class PlatformTestHost : WebApplicationFactory<Program>
         {
             DeletePluginsDirectory();
         }
+    }
+
+    /// <summary>
+    /// Hands the engine to the container without handing over its lifetime. Registering the provider itself
+    /// would let the first host's disposal destroy every store before the second host starts.
+    /// </summary>
+    private sealed class BorrowedStoreProvider(SqliteBotStoreProvider inner) : IBotStoreProvider
+    {
+        public StoreNames NewStore() => inner.NewStore();
+
+        public Task<IStoreUpgradeSession> BeginUpgrade(CancellationToken cancellationToken) =>
+            inner.BeginUpgrade(cancellationToken);
+
+        public Task<IBotStoreSession> OpenSession(
+            string schemaName, string roleName, CancellationToken cancellationToken) =>
+            inner.OpenSession(schemaName, roleName, cancellationToken);
+
+        public Task<long> MeasureFootprint(string schemaName, CancellationToken cancellationToken) =>
+            inner.MeasureFootprint(schemaName, cancellationToken);
+    }
+
+    /// <summary>
+    /// The host's configuration for this test. The <c>Model</c> section is written as a block and can be
+    /// omitted entirely, because "the host starts with no model configuration at all" is a property a test
+    /// has to be able to arrange rather than approximate with defaults spelled out.
+    /// </summary>
+    private Dictionary<string, string?> HostConfiguration()
+    {
+        var configuration = new Dictionary<string, string?>
+        {
+            ["Platform:AdminApiKey"] = _settings.AdminApiKey,
+            ["Platform:WebhookBaseUrl"] = _settings.WebhookBaseUrl,
+            ["Platform:PluginsDirectory"] = PluginsDirectory,
+            ["Platform:MaxExtensionPackageBytes"] =
+                _settings.MaxExtensionPackageBytes.ToString(CultureInfo.InvariantCulture),
+            ["Platform:ExtensionStoreStartupTimeout"] =
+                _settings.ExtensionStoreStartupTimeout.ToString("c", CultureInfo.InvariantCulture),
+            // Unused — the context below is re-registered on the in-memory provider. Present only
+            // because PersistenceOptions is validated on start, and a host that skipped that check
+            // would not be the host that ships.
+            ["Persistence:ConnectionString"] = "Host=integration-tests;Database=unused",
+            ["Logging:LogLevel:Default"] = _settings.MinimumLogLevel,
+            ["Data:StatementTimeout"] = _settings.StatementTimeout.ToString("c", CultureInfo.InvariantCulture),
+            ["Data:MaxRows"] = _settings.MaxRows.ToString(CultureInfo.InvariantCulture),
+            ["Data:MaxConnectionsPerBot"] = _settings.MaxConnectionsPerBot.ToString(CultureInfo.InvariantCulture),
+            ["Data:MaxStoreBytes"] = _settings.MaxStoreBytes.ToString(CultureInfo.InvariantCulture),
+            ["Data:FootprintInterval"] = _settings.FootprintInterval.ToString("c", CultureInfo.InvariantCulture),
+            ["Data:UpgradeBudget"] = _settings.UpgradeBudget.ToString("c", CultureInfo.InvariantCulture),
+            ["Data:RegistrationTimeout"] = _settings.RegistrationTimeout.ToString("c", CultureInfo.InvariantCulture)
+        };
+
+        if (_settings.ConfigureModelSection)
+        {
+            configuration["Model:PlatformRequestsPerMinute"] =
+                _settings.PlatformRequestsPerMinute.ToString(CultureInfo.InvariantCulture);
+            configuration["Model:DefaultRequestsPerMinute"] =
+                _settings.DefaultRequestsPerMinute.ToString(CultureInfo.InvariantCulture);
+            configuration["Model:DefaultAttemptTimeout"] =
+                _settings.AttemptTimeout.ToString("c", CultureInfo.InvariantCulture);
+            configuration["Model:DefaultTotalBudget"] =
+                _settings.TotalBudget.ToString("c", CultureInfo.InvariantCulture);
+        }
+
+        if (_settings.ModelBaseAddress is { } baseAddress)
+        {
+            configuration["Model:BaseAddress"] = baseAddress;
+        }
+
+        return configuration;
     }
 
     /// <summary>

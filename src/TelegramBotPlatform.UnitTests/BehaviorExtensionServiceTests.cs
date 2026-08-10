@@ -2,8 +2,10 @@ using System.Text;
 using FluentResults;
 using Microsoft.Extensions.Logging.Abstractions;
 using TelegramBotPlatform.Application;
+using TelegramBotPlatform.Application.Data;
 using TelegramBotPlatform.Public.Behaviors;
 using TelegramBotPlatform.Public.Bots;
+using TelegramBotPlatform.Public.Data;
 
 namespace TelegramBotPlatform.UnitTests;
 
@@ -539,13 +541,22 @@ public sealed class BehaviorExtensionServiceTests
         FakeExtensionLoader? loader = null,
         BehaviorCatalog? catalog = null,
         FakeBotRegistry? botRegistry = null,
-        long maxPackageBytes = long.MaxValue) =>
+        long maxPackageBytes = long.MaxValue,
+        UpgradeBotStores? upgradeStores = null) =>
         new(store ?? new InMemoryExtensionStore(),
             loader ?? new FakeExtensionLoader(),
             catalog ?? new BehaviorCatalog(),
             (botRegistry ?? new FakeBotRegistry()).List,
+            upgradeStores ?? NoStoreUpgrade,
             maxPackageBytes,
             NullLogger<BehaviorExtensionService>.Instance);
+
+    /// <summary>No behavior in these tests ships scripts, so the fleet upgrade has nothing to do.</summary>
+    private static Task<Result<UpgradeOutcome>> NoStoreUpgrade(
+        IReadOnlyDictionary<string, IReadOnlyList<StorageScript>> behaviors,
+        IReadOnlyList<BotRegistration> bots,
+        CancellationToken cancellationToken) =>
+        Task.FromResult(Result.Ok(UpgradeOutcome.Nothing));
 
     private static MemoryStream Package(string content = "package") =>
         new(Encoding.UTF8.GetBytes(content));

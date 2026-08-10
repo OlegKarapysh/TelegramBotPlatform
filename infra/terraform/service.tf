@@ -104,6 +104,16 @@ resource "aws_ecs_task_definition" "app" {
         # not hot-reloaded, so a changed secret VALUE would otherwise not roll the service. The value
         # is a one-way hash, not the secret. The app ignores this unknown Persistence:* key.
         { name = "Persistence__ConnectionRevision", value = substr(sha256(local.db_connection_string), 0, 16) },
+        # Model support (feature 004-openai-llm-integration). Note what is NOT here: there is no
+        # Model__ApiKey, because provider credentials are set through the admin API and stored
+        # encrypted in the database. Nothing about this feature needs a Secrets Manager entry or a
+        # task-role change, and the whole section could be dropped without the service failing to start.
+        #
+        # PlatformRequestsPerMinute is a PER-TASK ceiling: the counter behind it lives in process
+        # memory, so raising the service's desired count multiplies the effective ceiling by it.
+        { name = "Model__Provider", value = "openai" },
+        { name = "Model__PlatformRequestsPerMinute", value = tostring(var.model_platform_requests_per_minute) },
+        { name = "Model__DefaultRequestsPerMinute", value = tostring(var.model_default_requests_per_minute) },
       ]
 
       secrets = [

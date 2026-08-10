@@ -42,6 +42,91 @@ namespace TelegramBotPlatform.Persistence.Migrations
                     b.ToTable("DataProtectionKeys", "platform");
                 });
 
+            modelBuilder.Entity("TelegramBotPlatform.Persistence.Entities.BotModelConfigurationEntity", b =>
+                {
+                    b.Property<long>("BotId")
+                        .HasColumnType("bigint");
+
+                    b.Property<int?>("AnswerCharacterLimit")
+                        .HasColumnType("integer");
+
+                    b.Property<TimeSpan?>("AttemptTimeout")
+                        .HasColumnType("interval");
+
+                    b.Property<int?>("ContextCharacterLimit")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("MaxRetries")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Model")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<int?>("RequestsPerMinute")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("SystemPrompt")
+                        .HasColumnType("text");
+
+                    b.Property<float?>("Temperature")
+                        .HasColumnType("real");
+
+                    b.Property<float?>("TopP")
+                        .HasColumnType("real");
+
+                    b.Property<TimeSpan?>("TotalBudget")
+                        .HasColumnType("interval");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("BotId");
+
+                    b.ToTable("BotModelConfigurations", "platform");
+                });
+
+            modelBuilder.Entity("TelegramBotPlatform.Persistence.Entities.BotModelUsageEntity", b =>
+                {
+                    b.Property<long>("BotId")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("BotLabel")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<bool>("BotRemoved")
+                        .HasColumnType("boolean");
+
+                    b.Property<long>("InputTokens")
+                        .HasColumnType("bigint");
+
+                    b.Property<long>("OutputTokens")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime>("PeriodStart")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<long>("RequestCount")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("Version")
+                        .IsConcurrencyToken()
+                        .HasColumnType("uuid");
+
+                    b.HasKey("BotId");
+
+                    b.ToTable("BotModelUsage", "platform");
+                });
+
             modelBuilder.Entity("TelegramBotPlatform.Persistence.Entities.BotRegistrationEntity", b =>
                 {
                     b.Property<long>("Id")
@@ -87,6 +172,114 @@ namespace TelegramBotPlatform.Persistence.Migrations
                         .IsUnique();
 
                     b.ToTable("Bots", "platform");
+                });
+
+            modelBuilder.Entity("TelegramBotPlatform.Persistence.Entities.BotStoreEntity", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<string>("BehaviorKey")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<long?>("BotId")
+                        .HasColumnType("bigint");
+
+                    b.Property<long?>("Bytes")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("MeasuredAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("RoleName")
+                        .IsRequired()
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
+                    b.Property<string>("SchemaName")
+                        .IsRequired()
+                        .HasMaxLength(63)
+                        .HasColumnType("character varying(63)");
+
+                    b.Property<long>("TelegramBotId")
+                        .HasColumnType("bigint");
+
+                    b.Property<int>("Version")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BotId")
+                        .IsUnique()
+                        .HasFilter("\"BotId\" IS NOT NULL");
+
+                    b.HasIndex("TelegramBotId", "BehaviorKey")
+                        .IsUnique();
+
+                    b.ToTable("BotStores", "platform");
+                });
+
+            modelBuilder.Entity("TelegramBotPlatform.Persistence.Entities.ModelCredentialEntity", b =>
+                {
+                    b.Property<long>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<long>("Id"));
+
+                    b.Property<long?>("BotId")
+                        .HasColumnType("bigint");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<byte[]>("EncryptedValue")
+                        .IsRequired()
+                        .HasColumnType("bytea");
+
+                    b.Property<string>("Scope")
+                        .IsRequired()
+                        .HasMaxLength(16)
+                        .HasColumnType("character varying(16)");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("BotId");
+
+                    b.HasIndex("Scope", "BotId")
+                        .IsUnique();
+
+                    NpgsqlIndexBuilderExtensions.AreNullsDistinct(b.HasIndex("Scope", "BotId"), false);
+
+                    b.ToTable("ModelCredentials", "platform");
+                });
+
+            modelBuilder.Entity("TelegramBotPlatform.Persistence.Entities.BotModelConfigurationEntity", b =>
+                {
+                    b.HasOne("TelegramBotPlatform.Persistence.Entities.BotRegistrationEntity", null)
+                        .WithOne()
+                        .HasForeignKey("TelegramBotPlatform.Persistence.Entities.BotModelConfigurationEntity", "BotId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("TelegramBotPlatform.Persistence.Entities.ModelCredentialEntity", b =>
+                {
+                    b.HasOne("TelegramBotPlatform.Persistence.Entities.BotRegistrationEntity", null)
+                        .WithMany()
+                        .HasForeignKey("BotId")
+                        .OnDelete(DeleteBehavior.Cascade);
                 });
 #pragma warning restore 612, 618
         }

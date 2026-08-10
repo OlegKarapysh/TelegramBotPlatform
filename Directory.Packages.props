@@ -28,6 +28,14 @@
          is configured, so nothing here is needed for local development or the test suite. -->
     <PackageVersion Include="AWSSDK.S3" Version="4.0.101.5" />
   </ItemGroup>
+  <ItemGroup Label="AI">
+    <!-- The LLM seam behind IModelProvider (feature 004-openai-llm-integration).
+         Only referenced by Infrastructure; the official OpenAI SDK (2.12.0) arrives transitively via
+         Microsoft.Extensions.AI.OpenAI. The platform starts with no model configuration at all, so
+         nothing here is needed for local development or the test suite. -->
+    <PackageVersion Include="Microsoft.Extensions.AI" Version="10.8.3" />
+    <PackageVersion Include="Microsoft.Extensions.AI.OpenAI" Version="10.8.3" />
+  </ItemGroup>
   <ItemGroup Label="Persistence">
     <PackageVersion Include="Microsoft.EntityFrameworkCore" Version="10.0.8" />
     <PackageVersion Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.8" />
@@ -60,6 +68,18 @@
   <ItemGroup Label="Testing">
     <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
     <PackageVersion Include="xunit.v3.mtp-v2" Version="3.2.2" />
+    <!--
+      The offline engine for bot stores (feature 005-relational-data-access). Referenced by the integration
+      test project ONLY — never by a shipping assembly, which uses Npgsql. A bot store is defined by running
+      scripts, so it needs a real SQL engine; the EF in-memory provider supports neither raw SQL nor
+      transactions. SQLite is in-process with no server and no container, which is what FR-033 requires.
+    -->
+    <PackageVersion Include="Microsoft.Data.Sqlite" Version="10.0.8" />
+    <!-- Transitively pinned (CentralPackageTransitivePinningEnabled), same reason as MessagePack above.
+         Microsoft.Data.Sqlite pulls SQLitePCLRaw.lib.e_sqlite3 2.1.11, which has a known high-severity
+         advisory (GHSA-2m69-gcr7-jv3q); 2.1.12 is the patched release in that line. Without this the build
+         fails on NU1903, which is TreatWarningsAsErrors doing its job. -->
+    <PackageVersion Include="SQLitePCLRaw.lib.e_sqlite3" Version="2.1.12" />
     <!-- Boots the real WebApi entry point in-process (WebApplicationFactory) for the integration
          tests, so they exercise the host's own composition rather than a copy of it. -->
     <PackageVersion Include="Microsoft.AspNetCore.Mvc.Testing" Version="10.0.8" />

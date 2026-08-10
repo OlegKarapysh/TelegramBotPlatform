@@ -1,3 +1,6 @@
+using System.Reflection;
+using System.Runtime.Loader;
+
 namespace TelegramBotPlatform.IntegrationTests;
 
 /// <summary>
@@ -54,6 +57,36 @@ public sealed class BehaviorExtensionApiTests
 
         // Code that was not in the host when it started is now handling live traffic.
         Assert.Equal(["stressed"], replies);
+    }
+
+    [Fact]
+    public async Task AnUploadedBehavior_Shares_TheHostsFluentResultsAssembly()
+    {
+        // Regression, and a latent one: the model seam returns Result<ModelAnswer> ACROSS this boundary, so
+        // if a package's load context ever resolved its own FluentResults.dll the plugin's Result<T> would
+        // be a different type from the host's and the call would fail at load with a type-identity error
+        // nobody diagnoses quickly. Today a single uploaded .dll has no deps.json, so resolution falls
+        // through to the default context and unifies by accident — this pins it as a decision instead.
+        //
+        // The version half of the same compatibility story is BehaviorCatalogTests: the contract moved to
+        // "1.1" for the seam, and the catalog compares major only. The in-repo sample cannot stand in for a
+        // frozen "1.0" package because it recompiles against the current SDK, so what this asserts is the
+        // half that a rebuild cannot hide — the load context's own resolution.
+        await using var platform = PlatformTestHost.Start();
+        await platform.Admin.UploadBehaviorOk(SamplePlugin.FileName, SamplePlugin.Bytes);
+        var bot = await platform.RegisterBot("Reverse bot", SamplePlugin.BehaviorKey, BotToken);
+
+        var replies = await bot.DeliverAndAwaitReply("desserts", TestContext.Current.CancellationToken);
+
+        Assert.Equal(["stressed"], replies);
+        Assert.True(platform.Services.GetRequiredService<IBehaviorCatalog>()
+            .TryGet(SamplePlugin.BehaviorKey, out var loaded));
+        var pluginContext = AssemblyLoadContext.GetLoadContext(loaded!.GetType().Assembly);
+        Assert.NotNull(pluginContext);
+        Assert.NotSame(AssemblyLoadContext.Default, pluginContext);
+        Assert.Same(
+            typeof(Result).Assembly,
+            pluginContext.LoadFromAssemblyName(new AssemblyName("FluentResults")));
     }
 
     [Fact]

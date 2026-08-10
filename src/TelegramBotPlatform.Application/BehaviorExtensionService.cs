@@ -8,15 +8,41 @@ namespace TelegramBotPlatform.Application;
 public delegate Task<IReadOnlyList<BotRegistration>> ListRegisteredBots(CancellationToken cancellationToken);
 
 /// <summary>
-/// The outcome of storing a package: the name it was stored under, and the behavior keys it contributed.
+/// Carries the stores of every bot assigned to the given behaviors to those behaviors' current versions.
+/// A delegate for the same reason <see cref="ListRegisteredBots"/> is one: the migrator is scoped and this
+/// service is a singleton, so the composition root opens a scope per upgrade.
+/// </summary>
+public delegate Task<Result<UpgradeOutcome>> UpgradeBotStores(
+    IReadOnlyDictionary<string, IReadOnlyList<StorageScript>> behaviors,
+    IReadOnlyList<BotRegistration> bots,
+    CancellationToken cancellationToken);
+
+/// <summary>
+/// The outcome of storing a package: the name it was stored under, the behavior keys it contributed, and what
+/// the replacement did to the fleet's stores.
 /// <para>
 /// The name is returned rather than left for the caller to re-derive, because it is the <em>validated</em>
 /// one — a client may supply a path or padded name, and only this service knows what was actually stored.
 /// </para>
+/// <para>
+/// The three storage counts default to zero and stay there for <see cref="BehaviorExtensionService.Upload"/>:
+/// upload makes a behavior available and never creates a store. Only a replacement touches stores.
+/// </para>
 /// </summary>
 /// <param name="PackageName">The validated name the package is stored under, e.g. <c>Reverse.dll</c>.</param>
 /// <param name="BehaviorKeys">The keys now registered from this package.</param>
-public sealed record ExtensionApplied(string PackageName, IReadOnlyList<string> BehaviorKeys);
+/// <param name="StoresUpgraded">Existing stores carried to a higher version.</param>
+/// <param name="StoresCreated">
+/// Stores built from version 1 for assigned bots that had none — a behavior whose earlier version shipped no
+/// scripts becoming stateful, which is why this is reported separately rather than folded into the first.
+/// </param>
+/// <param name="Version">The highest script version this package ships, or 0 when it carries no scripts.</param>
+public sealed record ExtensionApplied(
+    string PackageName,
+    IReadOnlyList<string> BehaviorKeys,
+    int StoresUpgraded = 0,
+    int StoresCreated = 0,
+    int Version = 0);
 
 /// <summary>
 /// Owns the lifecycle of operator-supplied behavior extensions: restoring them from durable storage at
@@ -32,6 +58,7 @@ public sealed class BehaviorExtensionService(
     IExtensionLoader loader,
     IBehaviorCatalog catalog,
     ListRegisteredBots listRegisteredBots,
+    UpgradeBotStores upgradeBotStores,
     long maxPackageBytes,
     ILogger<BehaviorExtensionService> logger)
 {
@@ -183,6 +210,13 @@ public sealed class BehaviorExtensionService(
                 return Result.Fail<ExtensionApplied>(loadedNew.Errors);
             }
 
+            var sequences = ValidateSequences(loadedNew.Value.Behaviors);
+            if (sequences.IsFailed)
+            {
+                loadedNew.Value.Dispose();
+                return Result.Fail<ExtensionApplied>(sequences.Errors);
+            }
+
             var source = BehaviorSource.Extension(name.Value);
             var newKeys = loadedNew.Value.Behaviors.Select(behavior => behavior.Key).ToArray();
 
@@ -192,6 +226,21 @@ public sealed class BehaviorExtensionService(
             {
                 loadedNew.Value.Dispose();
                 return InUseError(disappearing, inUse);
+            }
+
+            // The stores move BEFORE the catalog does, so a refusal leaves the previous package serving against
+            // stores it still understands (FR-019). The upgrade is one transaction, so "refused" means every
+            // store is untouched rather than some subset needing to be put back.
+            //
+            // Deliberately not atomic with the store.Write below, and it cannot be: scripts are forward-only,
+            // so a committed upgrade has no undo. If the write fails after a successful upgrade the previous
+            // build serves against a newer schema, which additive scripts make harmless — the old code simply
+            // does not use what it does not know about.
+            var upgrade = await UpgradeStores(sequences.Value, cancellationToken);
+            if (upgrade.IsFailed)
+            {
+                loadedNew.Value.Dispose();
+                return Result.Fail<ExtensionApplied>(upgrade.Errors);
             }
 
             var registered = catalog.ReplaceSource(source, loadedNew.Value.Behaviors);
@@ -215,9 +264,20 @@ public sealed class BehaviorExtensionService(
             Swap(name.Value, loadedNew.Value, newKeys);
 
             logger.LogInformation(
-                "Replaced behavior extension {Package}; behaviors now {Keys}.", name.Value, string.Join(", ", newKeys));
+                "Replaced behavior extension {Package}; behaviors now {Keys}. "
+                + "Stores upgraded {Upgraded}, created {Created}, at storage version {Version}.",
+                name.Value,
+                string.Join(", ", newKeys),
+                upgrade.Value.StoresUpgraded,
+                upgrade.Value.StoresCreated,
+                HighestVersion(sequences.Value));
 
-            return Result.Ok(new ExtensionApplied(name.Value, newKeys));
+            return Result.Ok(new ExtensionApplied(
+                name.Value,
+                newKeys,
+                upgrade.Value.StoresUpgraded,
+                upgrade.Value.StoresCreated,
+                HighestVersion(sequences.Value)));
         }
         finally
         {
@@ -338,6 +398,57 @@ public sealed class BehaviorExtensionService(
         return Result.Ok(new ExtensionApplied(packageName, applied.Value));
     }
 
+    /// <summary>
+    /// Runs the fleet upgrade for the behaviors in a package, listing the bots it needs itself.
+    /// Short-circuited when the package carries no scripts at all, so a scriptless replacement is not slowed
+    /// by opening a transaction and taking the cross-instance lock (User Story 4 scenario 5).
+    /// </summary>
+    private async Task<Result<UpgradeOutcome>> UpgradeStores(
+        Dictionary<string, IReadOnlyList<StorageScript>> sequences, CancellationToken cancellationToken)
+    {
+        if (sequences.Count == 0)
+        {
+            return UpgradeOutcome.Nothing;
+        }
+
+        var bots = await listRegisteredBots(cancellationToken);
+
+        return await upgradeBotStores(sequences, bots, cancellationToken);
+    }
+
+    /// <summary>
+    /// Validates every behavior's script sequence, returning the ones that carry scripts. Called on every path
+    /// that loads a package — upload, replace and restore-at-startup — because a sequence with a gap, a
+    /// duplicate or an empty script must never become available to be registered against (FR-016).
+    /// </summary>
+    private static Result<Dictionary<string, IReadOnlyList<StorageScript>>> ValidateSequences(
+        IReadOnlyList<IBotBehavior> behaviors)
+    {
+        var sequences = new Dictionary<string, IReadOnlyList<StorageScript>>(StringComparer.Ordinal);
+
+        foreach (var behavior in behaviors)
+        {
+            var validated = ScriptSequence.Validate(behavior.StorageScripts);
+            if (validated.IsFailed)
+            {
+                return Result.Fail<Dictionary<string, IReadOnlyList<StorageScript>>>(
+                    new InvalidScriptSequenceError(
+                        $"Behavior \"{behavior.Key}\" ships an invalid storage script sequence. "
+                        + validated.Errors[0].Message));
+            }
+
+            if (validated.Value.Count > 0)
+            {
+                sequences[behavior.Key] = validated.Value;
+            }
+        }
+
+        return sequences;
+    }
+
+    private static int HighestVersion(Dictionary<string, IReadOnlyList<StorageScript>> sequences) =>
+        sequences.Count == 0 ? 0 : sequences.Values.Max(scripts => scripts[^1].Version);
+
     /// <summary>Loads bytes and registers the result, replacing whatever that package previously contributed.</summary>
     private Result<IReadOnlyList<string>> Apply(string packageName, byte[] content)
     {
@@ -345,6 +456,14 @@ public sealed class BehaviorExtensionService(
         if (loaded.IsFailed)
         {
             return Result.Fail<IReadOnlyList<string>>(loaded.Errors);
+        }
+
+        var sequences = ValidateSequences(loaded.Value.Behaviors);
+        if (sequences.IsFailed)
+        {
+            loaded.Value.Dispose();
+
+            return Result.Fail<IReadOnlyList<string>>(sequences.Errors);
         }
 
         var source = BehaviorSource.Extension(packageName);

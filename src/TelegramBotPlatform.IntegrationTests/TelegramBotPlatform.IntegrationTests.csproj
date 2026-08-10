@@ -18,6 +18,7 @@
 
     <ItemGroup>
         <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
+        <PackageReference Include="Microsoft.Data.Sqlite" />
         <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" />
         <PackageReference Include="Microsoft.NET.Test.Sdk" />
         <PackageReference Include="xunit.v3.mtp-v2" />
@@ -33,6 +34,10 @@
           references its types; see SamplePlugin.
         -->
         <ProjectReference Include="..\..\samples\ReverseBehavior\ReverseBehavior.csproj" />
+        <!-- Likewise for the LLM-backed sample: built and copied so AiSamplePlugin can upload its bytes. -->
+        <ProjectReference Include="..\..\samples\AiChatBehavior\AiChatBehavior.csproj" />
+        <!-- And the storage-backed sample, for DataSamplePlugin. -->
+        <ProjectReference Include="..\..\samples\CounterBehavior\CounterBehavior.csproj" />
     </ItemGroup>
 
 </Project>

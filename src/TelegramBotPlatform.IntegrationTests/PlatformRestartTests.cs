@@ -12,6 +12,7 @@ public sealed class PlatformRestartTests
     private const string ActiveBotToken = "111:survives-restart-token";
     private const string DisabledBotToken = "222:stays-down-token";
     private const string ReverseBotToken = "333:reverse-bot-token";
+    private const string ModelBotToken = "444:model-bot-token";
 
     [Fact]
     public async Task EveryNonDisabledBot_IsBroughtBackUp_WithTheTokenItStored()
@@ -186,6 +187,74 @@ public sealed class PlatformRestartTests
 
         Assert.Equal(HttpStatusCode.Unauthorized, stale.StatusCode);
         Assert.Equal(["echo: hello"], restored.Client.SentMessages);
+    }
+
+    [Fact]
+    public async Task ABotsModelCredentialsAndConfiguration_SurviveARestart_WithNoOperatorAction()
+    {
+        var database = new PlatformDatabase();
+        using var store = TemporaryDirectory.Create();
+        long botId;
+
+        await using (var before = Start(database, store))
+        {
+            before.RegisterBehavior(new ModelCallingBehavior());
+            await before.Admin.SetPlatformCredentialOk("sk-the-platform-default");
+            var bot = await before.RegisterBot("Model bot", ModelCallingBehavior.DefaultKey, ModelBotToken);
+            await before.ConfigureModel(bot.Id, new BotModelSettings("gpt-4o-mini", SystemPrompt: "the operator's prompt"));
+            await before.Admin.SetBotCredentialOk(bot.Id, "sk-this-bots-own");
+            await bot.DeliverAndAwaitReply("before", TestContext.Current.CancellationToken);
+            botId = bot.Id;
+        }
+
+        await using var after = Start(database, store);
+        after.RegisterBehavior(new ModelCallingBehavior());
+        after.Models.Answer("answered after the restart");
+
+        var replies = await (await after.Bot(botId))
+            .DeliverAndAwaitReply("after", TestContext.Current.CancellationToken);
+
+        // Nothing was re-entered. The credential is decrypted by a key ring this process did not generate
+        // but read back out of the same database, and the configuration — including the operator's prompt,
+        // which is the part with two possible owners — came back with it.
+        Assert.Equal(["answered after the restart"], replies);
+        var call = Assert.Single(after.Models.CallsFor(botId));
+        Assert.Equal("gpt-4o-mini", call.Model);
+        Assert.Equal("the operator's prompt", call.SystemPrompt);
+        Assert.Equal(CredentialScope.Bot, call.CredentialScope);
+        Assert.Equal(nameof(CredentialScope.Bot), (await after.Admin.GetBotCredentialOk(botId)).Scope);
+    }
+
+    [Fact]
+    public async Task TheMonthsUsageFigures_SurviveARestart_WithinTheMonth()
+    {
+        var database = new PlatformDatabase();
+        using var store = TemporaryDirectory.Create();
+        long botId;
+
+        await using (var before = Start(database, store))
+        {
+            before.RegisterBehavior(new ModelCallingBehavior());
+            before.Models.Answer("answered", new ModelUsage(InputTokens: 30, OutputTokens: 12));
+            await before.Admin.SetPlatformCredentialOk("sk-the-platform-default");
+            var bot = await before.RegisterBot("Model bot", ModelCallingBehavior.DefaultKey, ModelBotToken);
+            await before.ConfigureModel(bot.Id, new BotModelSettings("gpt-4o-mini"));
+            await bot.DeliverAndAwaitReply("before", TestContext.Current.CancellationToken);
+            await bot.DeliverAndAwaitReply("also before", TestContext.Current.CancellationToken);
+            botId = bot.Id;
+        }
+
+        await using var after = Start(database, store);
+        after.RegisterBehavior(new ModelCallingBehavior());
+        after.Models.Answer("answered again", new ModelUsage(InputTokens: 5, OutputTokens: 3));
+        await (await after.Bot(botId)).DeliverAndAwaitReply("after", TestContext.Current.CancellationToken);
+
+        var usage = await after.Admin.GetBotUsageOk(botId);
+
+        // A redeploy mid-month must not cost an operator the month's figures — they are the thing being
+        // reconciled against a bill that does not restart with the process.
+        Assert.Equal(3, usage.RequestCount);
+        Assert.Equal((65L, 27L), (usage.InputTokens, usage.OutputTokens));
     }
 
     /// <summary>Runs a bot's behavior into the ground on a first host, and returns the bot it left Failing.</summary>

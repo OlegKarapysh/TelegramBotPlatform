@@ -1,3 +1,5 @@
+using TelegramBotPlatform.Public.Data;
+
 namespace TelegramBotPlatform.Public.Behaviors;
 
 /// <summary>
@@ -15,6 +17,31 @@ public interface IBotBehavior
 
     /// <summary>SDK contract version this behavior was built against — see <see cref="BehaviorContractVersion"/>.</summary>
     string ContractVersion { get; }
+
+    /// <summary>
+    /// Whether this behavior cannot function without model configuration. Declaring it refuses to register a
+    /// bot against this behavior until the bot has a model configured, and refuses to take that
+    /// configuration away afterwards.
+    /// <para>
+    /// A <b>default interface member</b>, and deliberately so: this interface is implemented by every
+    /// plugin, so a required member would break every existing build. The default resolves in the host's
+    /// assembly — the interface is shared across the plugin load context — so a behavior compiled against an
+    /// earlier contract genuinely reports false at runtime with no rebuild.
+    /// </para>
+    /// </summary>
+    bool RequiresModelConfiguration => false;
+
+    /// <summary>
+    /// The ordered, versioned scripts that define and evolve this behavior's storage. Empty — the default —
+    /// means the behavior has no storage: it is never given a store and never asked for one.
+    /// <para>
+    /// A <b>default interface member</b>, for the same reason as <see cref="RequiresModelConfiguration"/>:
+    /// this interface is implemented by every plugin, so a required member would break every existing build.
+    /// The default resolves in the host's assembly, so a behavior compiled against an earlier contract
+    /// genuinely reports none at runtime with no rebuild.
+    /// </para>
+    /// </summary>
+    IReadOnlyList<StorageScript> StorageScripts => [];
 
     /// <summary>
     /// Handle one update for one bot. Should not throw for expected failures; any throw is caught and

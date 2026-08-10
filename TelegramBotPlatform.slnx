@@ -18,6 +18,8 @@
     <Project Path="src/TelegramBotPlatform.WebApi/TelegramBotPlatform.WebApi.csproj" />
   </Folder>
   <Folder Name="/samples/">
+    <Project Path="samples/AiChatBehavior/AiChatBehavior.csproj" />
+    <Project Path="samples/CounterBehavior/CounterBehavior.csproj" />
     <Project Path="samples/ReverseBehavior/ReverseBehavior.csproj" />
   </Folder>
 </Solution>
