@@ -1,9 +1,13 @@
 using System.Text;
 using FluentResults;
+using Microsoft.Extensions.Logging.Abstractions;
 using TelegramBotPlatform.Application;
+using TelegramBotPlatform.Application.Data;
+using TelegramBotPlatform.Application.Models;
 using TelegramBotPlatform.Public;
 using TelegramBotPlatform.Public.Behaviors;
 using TelegramBotPlatform.Public.Bots;
+using TelegramBotPlatform.Public.Models;
 
 namespace TelegramBotPlatform.UnitTests;
 
@@ -17,7 +21,7 @@ public sealed class BotRegistrationServiceTests
         var lifecycle = new FakeBotLifecycle();
         var service = CreateService(lifecycle: lifecycle);
 
-        var result = await service.Register("My Bot", "echo", "111:token", TestContext.Current.CancellationToken);
+        var result = await service.Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.True(result.IsSuccess);
         Assert.Equal("echo", result.Value.BehaviorKey);
@@ -26,11 +30,90 @@ public sealed class BotRegistrationServiceTests
     }
 
     [Fact]
+    public async Task Register_StoresTheSuppliedModelConfiguration()
+    {
+        var configurations = new FakeModelConfigurationStore();
+        var service = CreateService(modelConfigurations: configurations);
+
+        var result = await service.Register(
+            "My Bot", "echo", "111:token", new BotModelSettings("gpt-4o-mini"),
+            TestContext.Current.CancellationToken);
+
+        Assert.True(result.IsSuccess);
+        Assert.Equal("gpt-4o-mini", configurations.Stored[result.Value.Id].Model);
+    }
+
+    [Fact]
+    public async Task Register_IsRefused_WhenTheBehaviorNeedsAModelAndNoneIsSupplied()
+    {
+        var registry = new FakeBotRegistry();
+        var lifecycle = new FakeBotLifecycle();
+        var service = CreateService(registry, lifecycle: lifecycle, behaviorRequiresModel: true);
+
+        var result = await service.Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken);
+
+        // Refused before anything is written, so there is no bot to clean up and no receiver was started.
+        Assert.True(result.IsFailed);
+        Assert.Contains("requires model configuration", result.Errors.First().Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(await registry.List(TestContext.Current.CancellationToken));
+        Assert.Empty(lifecycle.Started);
+    }
+
+    [Fact]
+    public async Task Register_IsRefused_ForAStructurallyInvalidModel_BeforeAnythingIsWritten()
+    {
+        var registry = new FakeBotRegistry();
+        var configurations = new FakeModelConfigurationStore();
+        var service = CreateService(registry, modelConfigurations: configurations);
+
+        var result = await service.Register(
+            "My Bot", "echo", "111:token", new BotModelSettings("gpt-4o-mini", Temperature: 9f),
+            TestContext.Current.CancellationToken);
+
+        Assert.True(result.IsFailed);
+        Assert.Empty(await registry.List(TestContext.Current.CancellationToken));
+        Assert.Empty(configurations.Stored);
+    }
+
+    [Fact]
+    public async Task Register_RollsBackTheConfigurationToo_WhenTheReceiverCannotStart()
+    {
+        // The rollback already took the bot row back out; the configuration has to go with it, or a row is
+        // orphaned against a bot id that no longer exists — and that a later registration could be handed.
+        var registry = new FakeBotRegistry();
+        var configurations = new FakeModelConfigurationStore();
+        var lifecycle = new FakeBotLifecycle { StartThrows = TelegramRefusedTheWebhook };
+        var service = CreateService(registry, lifecycle: lifecycle, modelConfigurations: configurations);
+
+        var result = await service.Register(
+            "My Bot", "echo", "111:token", new BotModelSettings("gpt-4o-mini"),
+            TestContext.Current.CancellationToken);
+
+        Assert.True(result.IsFailed);
+        Assert.Empty(await registry.List(TestContext.Current.CancellationToken));
+        Assert.Empty(configurations.Stored);
+    }
+
+    [Fact]
+    public async Task Remove_StampsTheUsageRow_RatherThanLettingItGoWithTheBot()
+    {
+        var usage = new FakeModelUsageStore();
+        var service = CreateService(modelUsage: usage);
+        var bot = (await service.Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken)).Value;
+
+        await service.Remove(bot.Id, TestContext.Current.CancellationToken);
+
+        // Configuration and credential go with the bot through their cascades; the month's usage survives,
+        // because a bot retired half-way through a month still has to reconcile against the bill for it.
+        Assert.Equal([bot.Id], usage.Stamped);
+    }
+
+    [Fact]
     public async Task Register_Fails_ForUnknownBehavior()
     {
         var service = CreateService();
 
-        var result = await service.Register("My Bot", "unknown-behavior", "111:token", TestContext.Current.CancellationToken);
+        var result = await service.Register("My Bot", "unknown-behavior", "111:token", cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.True(result.IsFailed);
         Assert.Contains("Unknown behavior", result.Errors.First().Message, StringComparison.Ordinal);
@@ -42,7 +125,7 @@ public sealed class BotRegistrationServiceTests
         var lifecycle = new FakeBotLifecycle();
         var service = CreateService(validator: new FakeTokenValidator(succeeds: false), lifecycle: lifecycle);
 
-        var result = await service.Register("My Bot", "echo", "bad-token", TestContext.Current.CancellationToken);
+        var result = await service.Register("My Bot", "echo", "bad-token", cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.True(result.IsFailed);
         Assert.Empty(lifecycle.Started);
@@ -53,9 +136,9 @@ public sealed class BotRegistrationServiceTests
     {
         var registry = new FakeBotRegistry();
         var service = CreateService(registry);
-        await service.Register("First", "echo", "111:token", TestContext.Current.CancellationToken);
+        await service.Register("First", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken);
 
-        var result = await service.Register("Second", "echo", "111:token-again", TestContext.Current.CancellationToken);
+        var result = await service.Register("Second", "echo", "111:token-again", cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.True(result.IsFailed);
     }
@@ -66,7 +149,7 @@ public sealed class BotRegistrationServiceTests
         var registry = new FakeBotRegistry();
         var lifecycle = new FakeBotLifecycle();
         var service = CreateService(registry, lifecycle: lifecycle);
-        var bot = (await service.Register("My Bot", "echo", "111:token", TestContext.Current.CancellationToken)).Value;
+        var bot = (await service.Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken)).Value;
 
         var result = await service.Disable(bot.Id, TestContext.Current.CancellationToken);
 
@@ -81,7 +164,7 @@ public sealed class BotRegistrationServiceTests
         var registry = new FakeBotRegistry();
         var lifecycle = new FakeBotLifecycle();
         var service = CreateService(registry, lifecycle: lifecycle);
-        var bot = (await service.Register("My Bot", "echo", "111:token", TestContext.Current.CancellationToken)).Value;
+        var bot = (await service.Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken)).Value;
         await service.Disable(bot.Id, TestContext.Current.CancellationToken);
         lifecycle.Started.Clear();
 
@@ -98,7 +181,7 @@ public sealed class BotRegistrationServiceTests
         var registry = new FakeBotRegistry();
         var lifecycle = new FakeBotLifecycle();
         var service = CreateService(registry, new FakeTokenValidator(telegramBotId: 111), lifecycle);
-        var bot = (await service.Register("My Bot", "echo", "111:old-token", TestContext.Current.CancellationToken)).Value;
+        var bot = (await service.Register("My Bot", "echo", "111:old-token", cancellationToken: TestContext.Current.CancellationToken)).Value;
         lifecycle.Started.Clear();
 
         var result = await service.RotateToken(bot.Id, "111:new-token", TestContext.Current.CancellationToken);
@@ -113,7 +196,7 @@ public sealed class BotRegistrationServiceTests
         var registry = new FakeBotRegistry();
         var lifecycle = new FakeBotLifecycle();
         var bot = (await CreateService(registry, lifecycle: lifecycle)
-            .Register("My Bot", "echo", "111:token", TestContext.Current.CancellationToken)).Value;
+            .Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken)).Value;
         var serviceSeeingAnotherBot = CreateService(registry, new FakeTokenValidator(telegramBotId: 999), lifecycle);
         lifecycle.Started.Clear();
 
@@ -130,7 +213,7 @@ public sealed class BotRegistrationServiceTests
         var registry = new FakeBotRegistry();
         var lifecycle = new FakeBotLifecycle();
         var service = CreateService(registry, lifecycle: lifecycle);
-        var bot = (await service.Register("My Bot", "echo", "111:token", TestContext.Current.CancellationToken)).Value;
+        var bot = (await service.Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken)).Value;
 
         var result = await service.Remove(bot.Id, TestContext.Current.CancellationToken);
 
@@ -148,7 +231,7 @@ public sealed class BotRegistrationServiceTests
         var registry = new FakeBotRegistry();
         var service = CreateService(registry, lifecycle: new FakeBotLifecycle { StartThrows = TelegramRefusedTheWebhook });
 
-        var result = await service.Register("My Bot", "echo", "111:token", TestContext.Current.CancellationToken);
+        var result = await service.Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.True(result.IsFailed);
         Assert.Empty(await registry.List(TestContext.Current.CancellationToken));
@@ -161,7 +244,7 @@ public sealed class BotRegistrationServiceTests
         // endpoint can map and the caller can retry.
         var service = CreateService(lifecycle: new FakeBotLifecycle { StartThrows = TelegramRefusedTheWebhook });
 
-        var result = await service.Register("My Bot", "echo", "111:token", TestContext.Current.CancellationToken);
+        var result = await service.Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.True(result.IsFailed);
         Assert.Contains("could not be started", result.Errors.First().Message, StringComparison.Ordinal);
@@ -175,7 +258,7 @@ public sealed class BotRegistrationServiceTests
         var lifecycle = new FakeBotLifecycle { StartThrows = TelegramRefusedTheWebhook };
         var service = CreateService(lifecycle: lifecycle);
 
-        await service.Register("My Bot", "echo", "111:token", TestContext.Current.CancellationToken);
+        await service.Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.Single(lifecycle.Removed);
     }
@@ -185,10 +268,10 @@ public sealed class BotRegistrationServiceTests
     {
         var lifecycle = new FakeBotLifecycle { StartThrows = TelegramRefusedTheWebhook };
         var service = CreateService(lifecycle: lifecycle);
-        await service.Register("My Bot", "echo", "111:token", TestContext.Current.CancellationToken);
+        await service.Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken);
         lifecycle.StartThrows = null;
 
-        var retried = await service.Register("My Bot", "echo", "111:token", TestContext.Current.CancellationToken);
+        var retried = await service.Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken);
 
         // A stranded row would still hold the unique Telegram bot id, and answer 409 forever.
         Assert.True(retried.IsSuccess);
@@ -200,7 +283,7 @@ public sealed class BotRegistrationServiceTests
     {
         var lifecycle = new FakeBotLifecycle();
         var service = CreateService(lifecycle: lifecycle);
-        var bot = (await service.Register("My Bot", "echo", "111:token", TestContext.Current.CancellationToken)).Value;
+        var bot = (await service.Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken)).Value;
         await service.Disable(bot.Id, TestContext.Current.CancellationToken);
         lifecycle.StartThrows = TelegramRefusedTheWebhook;
 
@@ -219,7 +302,7 @@ public sealed class BotRegistrationServiceTests
         var registry = new FakeBotRegistry();
         var lifecycle = new FakeBotLifecycle();
         var service = CreateService(registry, new FakeTokenValidator(telegramBotId: 111), lifecycle);
-        var bot = (await service.Register("My Bot", "echo", "111:old-token", TestContext.Current.CancellationToken)).Value;
+        var bot = (await service.Register("My Bot", "echo", "111:old-token", cancellationToken: TestContext.Current.CancellationToken)).Value;
         lifecycle.StartThrows = TelegramRefusedTheWebhook;
 
         var result = await service.RotateToken(bot.Id, "111:new-token", TestContext.Current.CancellationToken);
@@ -237,7 +320,7 @@ public sealed class BotRegistrationServiceTests
         // on evidence from the deployment the operator took it down to fix.
         var counter = new BotFailureCounter();
         var service = CreateService(failureCounter: counter);
-        var bot = (await service.Register("My Bot", "echo", "111:token", TestContext.Current.CancellationToken)).Value;
+        var bot = (await service.Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken)).Value;
         counter.Increment(bot.Id);
         counter.Increment(bot.Id);
 
@@ -253,7 +336,7 @@ public sealed class BotRegistrationServiceTests
         // process.
         var counter = new BotFailureCounter();
         var service = CreateService(failureCounter: counter);
-        var bot = (await service.Register("My Bot", "echo", "111:token", TestContext.Current.CancellationToken)).Value;
+        var bot = (await service.Register("My Bot", "echo", "111:token", cancellationToken: TestContext.Current.CancellationToken)).Value;
         counter.Increment(bot.Id);
 
         await service.Remove(bot.Id, TestContext.Current.CancellationToken);
@@ -261,17 +344,95 @@ public sealed class BotRegistrationServiceTests
         Assert.Equal(1, counter.Increment(bot.Id));
     }
 
+    [Fact]
+    public async Task Remove_DeletesTheBotsModelConfigurationAndItsOwnCredential()
+    {
+        var configurations = new FakeModelConfigurationStore();
+        var credentials = new FakeModelCredentialStore();
+        var service = CreateService(modelConfigurations: configurations, modelCredentials: credentials);
+        var bot = (await service.Register("My Bot", "echo", "111:token", new BotModelSettings("gpt-4o-mini"), TestContext.Current.CancellationToken)).Value;
+        await credentials.SetForBot(bot.Id, [1, 2, 3], TestContext.Current.CancellationToken);
+
+        await service.Remove(bot.Id, TestContext.Current.CancellationToken);
+
+        // Done here rather than left to the schema's cascade: no encrypted provider credential may outlive
+        // the bot that owned it, and that must not depend on which database engine is underneath.
+        Assert.Empty(configurations.Stored);
+        Assert.Empty(credentials.ByBot);
+    }
+
     private static BotRegistrationService CreateService(
         FakeBotRegistry? registry = null,
         FakeTokenValidator? validator = null,
         FakeBotLifecycle? lifecycle = null,
-        BotFailureCounter? failureCounter = null) =>
-        new(registry ?? new FakeBotRegistry(),
-            new FakeBehaviorCatalog(),
+        BotFailureCounter? failureCounter = null,
+        FakeModelConfigurationStore? modelConfigurations = null,
+        FakeModelCredentialStore? modelCredentials = null,
+        FakeModelUsageStore? modelUsage = null,
+        bool behaviorRequiresModel = false,
+        FakeBotStoreCatalog? stores = null)
+    {
+        var storeCatalog = stores ?? new FakeBotStoreCatalog();
+
+        return new BotRegistrationService(
+            registry ?? new FakeBotRegistry(),
+            new FakeBehaviorCatalog(behaviorRequiresModel),
             new FakeTokenProtector(),
             validator ?? new FakeTokenValidator(),
             lifecycle ?? new FakeBotLifecycle(),
-            failureCounter ?? new BotFailureCounter());
+            failureCounter ?? new BotFailureCounter(),
+            new ModelRateLimiter(TimeProvider.System, ModelDefaults),
+            modelConfigurations ?? new FakeModelConfigurationStore(),
+            modelCredentials ?? new FakeModelCredentialStore(),
+            modelUsage ?? new FakeModelUsageStore(),
+            storeCatalog,
+            new StorageMigrator(
+                storeCatalog,
+                new FakeBotStoreProvider(),
+                StoreLimits,
+                NullLogger<StorageMigrator>.Instance),
+            new StoreConnectionAllowance());
+    }
+
+    private static DataLimits StoreLimits { get; } = new(
+        TimeSpan.FromSeconds(5), 1_000, 4, 268_435_456, TimeSpan.FromMinutes(2), TimeSpan.FromSeconds(30));
+
+    /// <summary>Present only because the limiter takes them; nothing on the registration path consults a limit.</summary>
+    private static ModelDefaults ModelDefaults => new(
+        PlatformRequestsPerMinute: 1000,
+        RequestsPerMinute: 100,
+        ContextCharacterLimit: 8000,
+        AnswerCharacterLimit: 2000,
+        AttemptTimeout: TimeSpan.FromSeconds(60),
+        TotalBudget: TimeSpan.FromSeconds(120),
+        MaxRetries: 3);
+
+    private sealed class FakeModelCredentialStore : IModelCredentialStore
+    {
+        public Dictionary<long, byte[]> ByBot { get; } = new();
+
+        public Task<bool> RemoveForBot(long botId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(ByBot.Remove(botId));
+
+        public Task SetForBot(long botId, byte[] encryptedValue, CancellationToken cancellationToken = default)
+        {
+            ByBot[botId] = encryptedValue;
+
+            return Task.CompletedTask;
+        }
+
+        public Task<StoredModelCredential?> Resolve(long botId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<StoredModelCredential?> GetPlatform(CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task SetPlatform(byte[] encryptedValue, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
+        public Task<bool> RemovePlatform(CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+    }
 
     private sealed class FakeBotRegistry : IBotRegistry
     {
@@ -347,11 +508,68 @@ public sealed class BotRegistrationServiceTests
         public string Unprotect(byte[] protectedToken) => Encoding.UTF8.GetString(protectedToken);
     }
 
-    private sealed class FakeBehaviorCatalog : IBehaviorCatalog
+    private sealed class FakeBehavior(bool requiresModelConfiguration) : IBotBehavior
+    {
+        public string Key => "echo";
+        public string DisplayName => "Echo";
+        public string ContractVersion => BehaviorContractVersion.Current;
+        public bool RequiresModelConfiguration { get; } = requiresModelConfiguration;
+
+        public Task HandleUpdate(IBotUpdateContext context, CancellationToken cancellationToken) =>
+            Task.CompletedTask;
+    }
+
+    private sealed class FakeModelConfigurationStore : IModelConfigurationStore
+    {
+        public Dictionary<long, BotModelSettings> Stored { get; } = new();
+
+        public Task<BotModelConfiguration?> Get(long botId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(Stored.TryGetValue(botId, out var settings)
+                ? new BotModelConfiguration(botId, settings, DateTime.UtcNow, DateTime.UtcNow)
+                : null);
+
+        public Task<BotModelConfiguration> Set(
+            long botId, BotModelSettings settings, CancellationToken cancellationToken = default)
+        {
+            Stored[botId] = settings;
+
+            return Task.FromResult(new BotModelConfiguration(botId, settings, DateTime.UtcNow, DateTime.UtcNow));
+        }
+
+        public Task<bool> Remove(long botId, CancellationToken cancellationToken = default) =>
+            Task.FromResult(Stored.Remove(botId));
+    }
+
+    private sealed class FakeModelUsageStore : IModelUsageStore
+    {
+        public List<long> Stamped { get; } = [];
+
+        public Task MarkBotRemoved(long botId, CancellationToken cancellationToken = default)
+        {
+            Stamped.Add(botId);
+
+            return Task.CompletedTask;
+        }
+
+        public Task<BotModelUsage?> Get(long botId, CancellationToken cancellationToken = default) =>
+            Task.FromResult<BotModelUsage?>(null);
+
+        public Task<IReadOnlyList<BotModelUsage>> List(CancellationToken cancellationToken = default) =>
+            Task.FromResult<IReadOnlyList<BotModelUsage>>([]);
+
+        public Task Record(
+            long botId, string botLabel, long inputTokens, long outputTokens,
+            CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task<int> PurgeCompletedMonths(CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+    }
+
+    private sealed class FakeBehaviorCatalog(bool requiresModelConfiguration = false) : IBehaviorCatalog
     {
         public bool TryGet(string key, out IBotBehavior? behavior)
         {
-            behavior = null;
+            behavior = key == "echo" ? new FakeBehavior(requiresModelConfiguration) : null;
             return key == "echo";
         }
 
@@ -400,5 +618,8 @@ public sealed class BotRegistrationServiceTests
 
             return Task.CompletedTask;
         }
+
+        /// <summary>Registration never cancels an update; the token exists for the router, not for this service.</summary>
+        public CancellationToken TokenFor(long botId) => CancellationToken.None;
     }
 }

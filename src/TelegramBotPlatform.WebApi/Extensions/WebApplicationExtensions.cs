@@ -54,6 +54,20 @@ public static class WebApplicationExtensions
                 startupLogger.LogWarning(
                     "Behavior extension {Package} is stored but not loaded: {Error}", package.PackageName, package.Error);
             }
+
+            // Last, and before the app serves: every behavior that could own a store is now in the catalog, so
+            // this is the first moment the reconciliation can see the whole picture (FR-035).
+            var reconciled = await scope.ServiceProvider
+                .GetRequiredService<StoreReconciliation>()
+                .Reconcile();
+
+            if (reconciled.IsFailed)
+            {
+                throw new InvalidOperationException(
+                    "Could not reconcile bot stores to their behaviors' current storage versions, so the "
+                    + "platform would serve bots whose stores are behind the behavior addressing them. "
+                    + $"Refusing to serve. {reconciled.Errors.First().Message}");
+            }
         }
     }
 }

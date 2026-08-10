@@ -132,3 +132,24 @@ variable "log_retention_days" {
   default     = 30
   description = "CloudWatch log retention in days (application and API Gateway access logs)."
 }
+
+variable "model_platform_requests_per_minute" {
+  type        = number
+  default     = 600
+  description = <<-EOT
+    Platform-wide ceiling on model requests, over a rolling minute, covering every bot regardless of
+    which credential it draws on.
+
+    Counted PER TASK: the counter lives in process memory, so with desired_count > 1 the effective
+    ceiling is this number times the task count. Single-task by design today (see desired_count).
+  EOT
+}
+
+variable "model_default_requests_per_minute" {
+  type        = number
+  default     = 20
+  description = <<-EOT
+    Per-bot rolling-minute limit for a bot whose own configuration sets none. A fallback, not a cap:
+    changing it moves every bot that never overrode it, and each bot is counted separately.
+  EOT
+}

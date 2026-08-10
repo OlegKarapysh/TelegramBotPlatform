@@ -16,6 +16,23 @@ public static class AdminEndpoints
         group.MapDelete("/bots/{id:long}", RemoveBot);
         group.MapGet("/behaviors", ListBehaviors);
 
+        group.MapGet("/stores", ListStores);
+        group.MapDelete("/stores/{botId:long}", DestroyStore);
+
+        group.MapPut("/bots/{id:long}/model", SetBotModel);
+        group.MapGet("/bots/{id:long}/model", GetBotModel);
+        group.MapDelete("/bots/{id:long}/model", RemoveBotModel);
+
+        group.MapGet("/bots/{id:long}/model/usage", GetBotModelUsage);
+        group.MapGet("/model/usage", ListModelUsage);
+
+        group.MapPut("/model/credential", SetPlatformCredential);
+        group.MapDelete("/model/credential", RemovePlatformCredential);
+        group.MapGet("/model/credential", GetPlatformCredential);
+        group.MapPut("/bots/{id:long}/model/credential", SetBotCredential);
+        group.MapDelete("/bots/{id:long}/model/credential", RemoveBotCredential);
+        group.MapGet("/bots/{id:long}/model/credential", GetBotCredential);
+
         var uploadSizeLimit = ExtensionUploadSizeLimit.From(
             app.Services.GetRequiredService<IOptions<PlatformOptions>>().Value);
 
@@ -48,7 +65,8 @@ public static class AdminEndpoints
 
     private static async Task<IResult> RegisterBot(RegisterBotRequest request, BotRegistrationService service, CancellationToken cancellationToken)
     {
-        var result = await service.Register(request.Label, request.BehaviorKey, request.Token, cancellationToken);
+        var result = await service.Register(
+            request.Label, request.BehaviorKey, request.Token, request.Model?.ToSettings(), cancellationToken);
         return result.IsFailed
             ? MapFailure(result.Errors)
             : Results.Created($"/admin/bots/{result.Value.Id}", ToResponse(result.Value));
@@ -91,11 +109,238 @@ public static class AdminEndpoints
     }
 
     /// <summary>
+    /// Sets or replaces a bot's model configuration. Takes effect on the bot's next request — no restart, no
+    /// re-upload — and makes no provider call.
+    /// <para>
+    /// Only <c>model</c> is required. Every other limit is <c>null</c> for "use the platform default", and
+    /// <c>systemPrompt</c> is the exception to that rule: setting it makes it the bot's prompt outright and
+    /// the behavior's is discarded in full, while leaving it null hands the prompt back to the behavior.
+    /// </para>
+    /// </summary>
+    private static async Task<IResult> SetBotModel(
+        long id,
+        SetBotModelRequest request,
+        ModelConfigurationService configurations,
+        IOptions<ModelOptions> options,
+        CancellationToken cancellationToken)
+    {
+        var result = await configurations.Set(id, request.ToSettings(), cancellationToken);
+
+        return result.IsFailed
+            ? MapFailure(result.Errors)
+            : Results.Ok(ToResponse(result.Value, options.Value));
+    }
+
+    /// <summary>The bot's configuration, with the limits it will actually use already resolved.</summary>
+    private static async Task<IResult> GetBotModel(
+        long id,
+        ModelConfigurationService configurations,
+        IOptions<ModelOptions> options,
+        CancellationToken cancellationToken)
+    {
+        var result = await configurations.Get(id, cancellationToken);
+
+        return result.IsFailed
+            ? MapFailure(result.Errors)
+            : Results.Ok(ToResponse(result.Value, options.Value));
+    }
+
+    /// <summary>
+    /// Takes the configuration away. Refused with <c>409</c> while the bot's assigned behavior declares it
+    /// cannot function without one, carrying the blocking bot id.
+    /// </summary>
+    private static async Task<IResult> RemoveBotModel(
+        long id, ModelConfigurationService configurations, CancellationToken cancellationToken)
+    {
+        var result = await configurations.Remove(id, cancellationToken);
+
+        return result.IsFailed ? MapFailure(result.Errors) : Results.NoContent();
+    }
+
+    /// <summary>
+    /// One bot's consumption this month. <c>404</c> when it has none — a bot that has not reached a model
+    /// this month has no record, which is different from one that used nothing.
+    /// </summary>
+    private static async Task<IResult> GetBotModelUsage(
+        long id, ModelUsageService usage, CancellationToken cancellationToken)
+    {
+        var record = await usage.Get(id, cancellationToken);
+
+        return record is null ? Results.NotFound() : Results.Ok(ToResponse(record));
+    }
+
+    /// <summary>
+    /// Every bot with usage this month, removed bots included, as a list of per-bot records — and
+    /// <b>deliberately no total</b>.
+    /// <para>
+    /// A list of per-bot figures is not an aggregate: every number is still attributable to exactly one bot
+    /// and the operator does the summing. But the listing has to exist, because a removed bot's record is
+    /// reachable through nothing else — its own bot route is gone — and without it the month would not
+    /// reconcile.
+    /// </para>
+    /// </summary>
+    private static async Task<IResult> ListModelUsage(ModelUsageService usage, CancellationToken cancellationToken) =>
+        Results.Ok((await usage.List(cancellationToken)).Select(ToResponse));
+
+    // Model credentials. Six routes, and one property runs through all of them: NONE of them calls the
+    // model provider, on the way in or on the way out.
+    //
+    // That is a decision, not an omission. Verifying a key at the write would mean an operator could not
+    // configure the platform while the provider was down or unreachable from this network — so a key is
+    // accepted on its shape alone and proved only when a bot first uses it. What that costs is real: a
+    // mistyped key looks accepted until a user hits it. What pays for it is InvalidCredentialError carrying
+    // the SCOPE that was used, so the failure names which of the two credentials to correct.
+    //
+    // And no route returns a credential. There is no shape here that could: a read answers
+    // { configured, scope, updatedAt } and nothing else, which is the whole of what an operator can learn.
+
+    /// <summary>
+    /// Sets or replaces the platform-default credential. Idempotent, takes effect on the next request with
+    /// no restart, and makes no provider call.
+    /// </summary>
+    private static async Task<IResult> SetPlatformCredential(
+        SetCredentialRequest request, ModelCredentialService credentials, CancellationToken cancellationToken)
+    {
+        var result = await credentials.SetPlatform(request.ApiKey, cancellationToken);
+
+        return result.IsFailed ? MapFailure(result.Errors) : Results.NoContent();
+    }
+
+    /// <summary>
+    /// Removes the platform default. Bots with their own credential keep working; bots relying on the
+    /// default begin reporting <em>not configured</em>. Makes no provider call.
+    /// </summary>
+    private static async Task<IResult> RemovePlatformCredential(
+        ModelCredentialService credentials, CancellationToken cancellationToken)
+    {
+        await credentials.RemovePlatform(cancellationToken);
+
+        return Results.NoContent();
+    }
+
+    /// <summary>Whether a platform default is configured and when it last changed — never its value.</summary>
+    private static async Task<IResult> GetPlatformCredential(
+        ModelCredentialService credentials, CancellationToken cancellationToken) =>
+        Results.Ok(ToResponse(await credentials.PlatformStatus(cancellationToken)));
+
+    /// <summary>
+    /// Sets or replaces one bot's own credential, which takes precedence over the platform default for that
+    /// bot's requests only. <c>404</c> if the bot does not exist. Makes no provider call.
+    /// </summary>
+    private static async Task<IResult> SetBotCredential(
+        long id,
+        SetCredentialRequest request,
+        ModelCredentialService credentials,
+        CancellationToken cancellationToken)
+    {
+        var result = await credentials.SetForBot(id, request.ApiKey, cancellationToken);
+
+        return result.IsFailed ? MapFailure(result.Errors) : Results.NoContent();
+    }
+
+    /// <summary>
+    /// Removes one bot's own credential; it falls back to the platform default, or reports <em>not
+    /// configured</em> when there is none. Makes no provider call.
+    /// </summary>
+    private static async Task<IResult> RemoveBotCredential(
+        long id, ModelCredentialService credentials, CancellationToken cancellationToken)
+    {
+        await credentials.RemoveForBot(id, cancellationToken);
+
+        return Results.NoContent();
+    }
+
+    /// <summary>
+    /// Whether this bot would find a credential, and <b>which rung would answer</b> — its own or the
+    /// platform default. That makes the resolution order legible from one call instead of leaving an
+    /// operator to cross-reference two. Never returns the value.
+    /// </summary>
+    private static async Task<IResult> GetBotCredential(
+        long id,
+        ModelCredentialService credentials,
+        BotRegistrationService bots,
+        CancellationToken cancellationToken)
+    {
+        // Checked so a bot that does not exist is reported as missing rather than as "no credential
+        // configured", which would read as a thing an operator could fix by setting one.
+        if (await bots.Get(id, cancellationToken) is null)
+        {
+            return Results.NotFound();
+        }
+
+        return Results.Ok(ToResponse(await credentials.BotStatus(id, cancellationToken)));
+    }
+
+    /// <summary>
     /// The assignable behaviors, plus every package held in the extension store — including any that
     /// failed to load, so an operator can see why a behavior is missing and repair it by name.
     /// </summary>
     private static IResult ListBehaviors(IBehaviorCatalog catalog, BehaviorExtensionService extensions) =>
         Results.Ok(new { behaviors = catalog.List(), packages = extensions.Packages });
+
+    /// <summary>
+    /// Lists every bot store: which bot owns it, what storage version it is on, and how big it was at the last
+    /// sweep (FR-031).
+    /// <para>
+    /// <c>bytes</c> and <c>measuredAt</c> are null until the first sweep, and are the figure the footprint
+    /// limit is compared against rather than a live measurement — so what refuses a write and what an operator
+    /// reads here are the same number by construction. <c>orphaned</c> means the bot was removed and its data
+    /// deliberately outlived the registration.
+    /// </para>
+    /// <para>
+    /// There is no field here that could carry a credential, a connection string or a stored value, and that
+    /// is deliberate: the response is built from the catalog alone, which never sees inside a store.
+    /// </para>
+    /// </summary>
+    private static async Task<IResult> ListStores(BotStoreService stores, CancellationToken cancellationToken)
+    {
+        var result = await stores.List(cancellationToken);
+
+        return result.IsFailed
+            ? MapFailure(result.Errors)
+            : Results.Ok(new
+            {
+                stores = result.Value.Select(store => new
+                {
+                    botId = store.BotId,
+                    telegramBotId = store.TelegramBotId,
+                    behaviorKey = store.BehaviorKey,
+                    version = store.Version,
+                    bytes = store.Bytes,
+                    measuredAt = store.MeasuredAt,
+                    orphaned = store.Orphaned
+                })
+            });
+    }
+
+    /// <summary>
+    /// Destroys a bot's store — explicit, irreversible, and confirmed in the response (FR-031).
+    /// <para>
+    /// Refused with 409 while the bot is enabled: disable it first. Re-enabling afterwards gives the bot a
+    /// fresh, empty store at the behavior's current version through the same create-or-reattach path
+    /// registration uses, so there is no separate recreate mechanism to get wrong.
+    /// </para>
+    /// <para>
+    /// An orphaned store — one whose bot was removed — is addressed by that bot's Telegram id, because
+    /// removing the bot took its registry id with it. A live registration always resolves first.
+    /// </para>
+    /// </summary>
+    private static async Task<IResult> DestroyStore(
+        long botId, BotStoreService stores, CancellationToken cancellationToken)
+    {
+        var result = await stores.Destroy(botId, cancellationToken);
+
+        return result.IsFailed
+            ? MapFailure(result.Errors)
+            : Results.Ok(new
+            {
+                destroyed = true,
+                botId = result.Value.BotId,
+                telegramBotId = result.Value.TelegramBotId,
+                behaviorKey = result.Value.BehaviorKey,
+                bytes = result.Value.Bytes
+            });
+    }
 
     /// <summary>
     /// Uploads a compiled behavior-extension assembly, loads it, and registers every <see cref="IBotBehavior"/>
@@ -146,9 +391,21 @@ public static class AdminEndpoints
         await using var stream = package.OpenReadStream();
         var result = await extensions.Replace(packageName, stream, cancellationToken);
 
+        // The three storage fields are added rather than replacing anything: the replacement carries the
+        // fleet's stores with it and the call does not return until that has ended either way, so the response
+        // has to say which outcome occurred (FR-019). storesCreated is separate from storesUpgraded on
+        // purpose — a behavior whose earlier version shipped no scripts has assigned bots with no store, and
+        // the upgrade builds those from version 1.
         return result.IsFailed
             ? MapFailure(result.Errors)
-            : Results.Ok(new { loaded = result.Value.BehaviorKeys, assembly = result.Value.PackageName });
+            : Results.Ok(new
+            {
+                loaded = result.Value.BehaviorKeys,
+                assembly = result.Value.PackageName,
+                storesUpgraded = result.Value.StoresUpgraded,
+                storesCreated = result.Value.StoresCreated,
+                version = result.Value.Version
+            });
     }
 
     /// <summary>Removes a stored extension. Refused while a registered bot is still assigned to one of its behaviors.</summary>
@@ -212,6 +469,46 @@ public static class AdminEndpoints
             // An in-use refusal carries the blocking bot ids so tooling need not parse the message.
             case BehaviorInUseError inUse:
                 return Results.Conflict(new { error = message, bots = inUse.BotIds });
+
+            case ModelConfigurationNotFoundError:
+                return Results.NotFound(new { error = message });
+
+            case ModelConfigurationInUseError inUse:
+                return Results.Conflict(new { error = message, bots = inUse.BotIds });
+
+            // The storage families, mapped by type for the reason ExtensionErrors are: the status an operator's
+            // tooling branches on must not depend on how a message happens to be worded.
+
+            // A sequence a package cannot be made available with — the operator's own input, so a 400.
+            case InvalidScriptSequenceError:
+                return Results.BadRequest(new { error = message });
+
+            // Both are refusals about the state the stores are already in, not about the request's shape: the
+            // package rewrote a script a store ran, or is behind one. The script and versions travel as fields
+            // so tooling need not parse the message for them.
+            case ScriptHistoryRewrittenError rewritten:
+                return Results.Conflict(new { error = message, script = rewritten.Script, version = rewritten.Version });
+
+            case ScriptDowngradeError downgrade:
+                return Results.Conflict(
+                    new { error = message, packageVersion = downgrade.PackageVersion, storeVersion = downgrade.StoreVersion });
+
+            case UpgradeBudgetExceededError budget:
+                return Results.Conflict(new { error = message, budget = budget.Budget });
+
+            case StoreUpgradeFailedError failed:
+                return Results.Conflict(new { error = message, bot = failed.BotId, version = failed.Version });
+
+            case StoreInUseError storeInUse:
+                return Results.Conflict(new { error = message, bot = storeInUse.BotId });
+
+            case StoreNotFoundError:
+                return Results.NotFound(new { error = message });
+
+            // The database being unreachable is the platform temporarily unable to serve, exactly as an
+            // unreachable extension store is — never the caller's fault, so never a 400.
+            case DataStoreUnavailableError:
+                return Results.Json(new { error = message }, statusCode: StatusCodes.Status503ServiceUnavailable);
         }
 
         if (message.Contains("already registered", StringComparison.OrdinalIgnoreCase)
@@ -240,7 +537,108 @@ public static class AdminEndpoints
         updatedAt = bot.UpdatedAt
     };
 
-    private sealed record RegisterBotRequest(string Label, string BehaviorKey, string Token);
+    /// <summary>
+    /// A credential read-back. Three fields, and deliberately no fourth: there is no representation here in
+    /// which a key could travel, so no future edit can leak one by widening a shape.
+    /// </summary>
+    private static object ToResponse(CredentialStatus status) => new
+    {
+        configured = status.Configured,
+        scope = status.Scope?.ToString(),
+        updatedAt = status.UpdatedAt
+    };
+
+    /// <summary>
+    /// A bot's model configuration as an operator reads it back: what they set, plus an <c>effective</c>
+    /// block of the limits the platform will actually use — their overrides resolved over the platform
+    /// defaults. Debugging a limit against a set of nulls means reconciling two sources by hand, which is
+    /// exactly the moment an operator is most likely to get it wrong.
+    /// </summary>
+    private static object ToResponse(BotModelConfiguration configuration, ModelOptions defaults)
+    {
+        var settings = configuration.Settings;
+        var fromOperator = settings.SystemPrompt is not null;
+
+        return new
+        {
+            botId = configuration.BotId,
+            model = settings.Model,
+            systemPrompt = settings.SystemPrompt,
+            promptSource = (fromOperator ? PromptSource.Operator : PromptSource.Behavior).ToString(),
+            // The note is not decoration. When the behavior owns the prompt there is no text to show — it is
+            // composed while an update is being handled, so nothing exists to display in advance — and an
+            // operator seeing a bare null would reasonably conclude their bot has no instructions at all.
+            promptSourceNote = fromOperator
+                ? "This bot's prompt is yours; the behavior's is discarded. Clear systemPrompt to hand it back."
+                : "This bot's behavior supplies its own prompt per request; it cannot be shown here. "
+                  + "Set systemPrompt to take it over.",
+            temperature = settings.Temperature,
+            topP = settings.TopP,
+            effective = new
+            {
+                requestsPerMinute = settings.RequestsPerMinute ?? defaults.DefaultRequestsPerMinute,
+                contextCharacterLimit = settings.ContextCharacterLimit ?? defaults.DefaultContextCharacterLimit,
+                answerCharacterLimit = settings.AnswerCharacterLimit ?? defaults.DefaultAnswerCharacterLimit,
+                attemptTimeout = settings.AttemptTimeout ?? defaults.DefaultAttemptTimeout,
+                totalBudget = settings.TotalBudget ?? defaults.DefaultTotalBudget,
+                maxRetries = settings.MaxRetries ?? defaults.DefaultMaxRetries
+            },
+            updatedAt = configuration.UpdatedAt
+        };
+    }
+
+    /// <summary>
+    /// One bot's usage record. The <c>note</c> is required rather than decorative: the two figures measure
+    /// different things — attempts against tokens billed — and an operator reconciling an invoice who reads
+    /// them as one number would draw exactly the wrong conclusion from a bot that has been failing all month.
+    /// </summary>
+    private static object ToResponse(BotModelUsage usage) => new
+    {
+        botId = usage.BotId,
+        label = usage.BotLabel,
+        periodStart = usage.PeriodStart,
+        requestCount = usage.RequestCount,
+        inputTokens = usage.InputTokens,
+        outputTokens = usage.OutputTokens,
+        removed = usage.BotRemoved,
+        note = "requestCount includes retried and failed provider attempts; token figures are exactly what "
+               + "the provider reported."
+    };
+
+    private sealed record RegisterBotRequest(
+        string Label, string BehaviorKey, string Token, SetBotModelRequest? Model = null);
 
     private sealed record RotateTokenRequest(string Token);
+
+    private sealed record SetCredentialRequest(string ApiKey);
+
+    /// <summary>
+    /// The configuration an operator submits. Every field but <c>Model</c> is optional and <c>null</c> means
+    /// "use the platform default" — so this deliberately mirrors <see cref="BotModelSettings"/> rather than
+    /// flattening the defaults in, which would freeze them into the row.
+    /// </summary>
+    private sealed record SetBotModelRequest(
+        string Model,
+        string? SystemPrompt = null,
+        float? Temperature = null,
+        float? TopP = null,
+        int? RequestsPerMinute = null,
+        int? ContextCharacterLimit = null,
+        int? AnswerCharacterLimit = null,
+        TimeSpan? AttemptTimeout = null,
+        TimeSpan? TotalBudget = null,
+        int? MaxRetries = null)
+    {
+        public BotModelSettings ToSettings() => new(
+            Model,
+            SystemPrompt,
+            Temperature,
+            TopP,
+            RequestsPerMinute,
+            ContextCharacterLimit,
+            AnswerCharacterLimit,
+            AttemptTimeout,
+            TotalBudget,
+            MaxRetries);
+    }
 }

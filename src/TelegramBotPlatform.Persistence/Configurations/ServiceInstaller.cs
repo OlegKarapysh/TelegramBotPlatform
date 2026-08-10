@@ -22,6 +22,9 @@ public static class ServiceInstaller
             services.AddScoped<DbContext>(serviceProvider => serviceProvider.GetRequiredService<PlatformDbContext>());
 
             services.AddScoped<IBotRegistry, PostgresBotRegistry>();
+            services.AddScoped<IModelConfigurationStore, PostgresModelConfigurationStore>();
+            services.AddScoped<IModelUsageStore, PostgresModelUsageStore>();
+            services.AddScoped<IBotStoreCatalog, PostgresBotStoreCatalog>();
 
             return services;
         }

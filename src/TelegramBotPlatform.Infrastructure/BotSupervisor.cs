@@ -23,9 +23,13 @@ public sealed class BotSupervisor(
 
         StopReceiveLoop(botId);
 
+        // Every running bot gets one, in both modes. In Development it also stops the polling loop; in
+        // either mode it is what TokenFor hands to an update in flight, so taking a bot down abandons the
+        // work it was mid-way through instead of letting it answer from a bot that has stopped.
+        var cts = new CancellationTokenSource();
+
         if (environment.IsDevelopment())
         {
-            var cts = new CancellationTokenSource();
             var loopToken = cts.Token;
             var receiveLoop = Task.Run(() => RunPollingLoop(botId, client, loopToken), CancellationToken.None);
             _runningBots[botId] = new RunningBot(cts, receiveLoop, IsWebhook: false);
@@ -41,7 +45,7 @@ public sealed class BotSupervisor(
                 secretToken: secret,
                 cancellationToken: cancellationToken);
 
-            _runningBots[botId] = new RunningBot(Cts: null, ReceiveLoop: null, IsWebhook: true);
+            _runningBots[botId] = new RunningBot(cts, ReceiveLoop: null, IsWebhook: true);
         }
 
         logger.LogInformation("Bot {BotId} started ({Mode})", botId, environment.IsDevelopment() ? "polling" : "webhook");
@@ -91,14 +95,28 @@ public sealed class BotSupervisor(
         }
     }
 
+    /// <summary>
+    /// This bot's cancellation token, or <see cref="CancellationToken.None"/> when it is not running here.
+    /// <para>
+    /// Read from the dictionary rather than cached anywhere: <see cref="Start"/> replaces the entry on a
+    /// restart or a token rotation, and an update must link the token of the receiver it actually arrived
+    /// through.
+    /// </para>
+    /// </summary>
+    public CancellationToken TokenFor(long botId) =>
+        _runningBots.TryGetValue(botId, out var running) ? running.Cts.Token : CancellationToken.None;
+
     private void StopReceiveLoop(long botId)
     {
         if (_runningBots.TryRemove(botId, out var running))
         {
-            running.Cts?.Cancel();
-            running.Cts?.Dispose();
+            // Cancelled but deliberately not disposed. The token is handed out to in-flight updates by
+            // TokenFor, which link it into their own sources; disposing here would race that linking for
+            // the exact updates this cancellation exists to abandon. One finalizer-free object per bot
+            // start, held only until the last handler holding its token lets go.
+            running.Cts.Cancel();
         }
     }
 
-    private sealed record RunningBot(CancellationTokenSource? Cts, Task? ReceiveLoop, bool IsWebhook);
+    private sealed record RunningBot(CancellationTokenSource Cts, Task? ReceiveLoop, bool IsWebhook);
 }

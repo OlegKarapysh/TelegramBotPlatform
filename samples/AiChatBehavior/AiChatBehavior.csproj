@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+    <PropertyGroup>
+        <TargetFramework>net10.0</TargetFramework>
+        <ImplicitUsings>enable</ImplicitUsings>
+        <Nullable>enable</Nullable>
+    </PropertyGroup>
+
+    <ItemGroup>
+      <!-- The ONLY reference, and that is the point of this sample: an LLM-backed behavior needs no provider
+           package, no HTTP client and no credential of its own. The platform owns all three. -->
+      <ProjectReference Include="..\..\src\TelegramBotPlatform.Public\TelegramBotPlatform.Public.csproj" />
+    </ItemGroup>
+
+</Project>

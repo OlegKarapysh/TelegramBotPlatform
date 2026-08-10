@@ -63,6 +63,22 @@ public sealed class BehaviorCatalogTests
     }
 
     [Fact]
+    public void Register_Succeeds_ForABehaviorBuiltAgainstTheFirstContractVersion()
+    {
+        // Regression: the contract moved "1.0" -> "1.1" when the model seam was added. Every package an
+        // operator has already uploaded reports "1.0" and must keep loading with no rebuild, which the
+        // major-only comparison is what guarantees. A future MAJOR bump is meant to fail this test loudly
+        // rather than quietly stop loading everyone's packages.
+        var catalog = new BehaviorCatalog();
+
+        var result = catalog.Register(new FakeBehavior("legacy", "1.0"), Source);
+
+        Assert.True(result.IsSuccess);
+        Assert.True(catalog.TryGet("legacy", out _));
+        Assert.NotEqual("1.0", BehaviorContractVersion.Current);
+    }
+
+    [Fact]
     public void TryGet_ReturnsFalse_ForUnknownKey()
     {
         var catalog = new BehaviorCatalog();

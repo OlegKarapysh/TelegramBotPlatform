@@ -1,7 +1,13 @@
 global using System.Net;
 global using System.Net.Http.Json;
 global using System.Text.Json;
+global using FluentResults;
+global using Microsoft.Extensions.DependencyInjection;
 global using Telegram.Bot;
+global using TelegramBotPlatform.Application.Data;
+global using TelegramBotPlatform.Application.Models;
 global using TelegramBotPlatform.IntegrationTests.Infrastructure;
 global using TelegramBotPlatform.Public.Behaviors;
 global using TelegramBotPlatform.Public.Bots;
+global using TelegramBotPlatform.Public.Data;
+global using TelegramBotPlatform.Public.Models;

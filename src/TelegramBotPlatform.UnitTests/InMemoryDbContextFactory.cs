@@ -9,8 +9,15 @@ namespace TelegramBotPlatform.UnitTests;
 /// </summary>
 internal static class InMemoryDbContextFactory
 {
-    public static PlatformDbContext Create() =>
+    public static PlatformDbContext Create() => Create(Guid.NewGuid().ToString());
+
+    /// <summary>
+    /// A context over a <b>named</b> database, so several contexts can share one store. That is what makes a
+    /// concurrency test possible: in the running host each request gets its own scoped context over the same
+    /// database, and a race between two of them is invisible to a test where every context has its own.
+    /// </summary>
+    public static PlatformDbContext Create(string databaseName) =>
         new(new DbContextOptionsBuilder<PlatformDbContext>()
-            .UseInMemoryDatabase(Guid.NewGuid().ToString())
+            .UseInMemoryDatabase(databaseName)
             .Options);
 }

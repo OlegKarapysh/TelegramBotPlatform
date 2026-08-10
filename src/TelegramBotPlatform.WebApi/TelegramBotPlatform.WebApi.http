@@ -81,3 +81,112 @@ Content-Type: application/octet-stream
 # 409 with the blocking bot ids while any registered bot still uses one of its behaviors.
 DELETE {{host}}/admin/behaviors/ReverseBehavior.dll
 Authorization: Bearer {{adminKey}}
+
+# ---------------------------------------------------------------------------------------------------
+# Model support. Nothing below ever calls the model provider: a credential is stored as supplied and
+# proved only when a bot first uses it, so the platform can always be configured while OpenAI is down.
+# ---------------------------------------------------------------------------------------------------
+
+### Set (or replace) the platform-default provider credential
+# Encrypted at rest with the same key ring as bot tokens. There is no route that reads it back.
+PUT {{host}}/admin/model/credential
+Authorization: Bearer {{adminKey}}
+Content-Type: application/json
+
+{
+  "apiKey": "sk-your-openai-key"
+}
+
+### Whether a platform default is configured — never its value
+GET {{host}}/admin/model/credential
+Authorization: Bearer {{adminKey}}
+
+### Give one bot its own credential, overriding the default for that bot only
+PUT {{host}}/admin/bots/1/model/credential
+Authorization: Bearer {{adminKey}}
+Content-Type: application/json
+
+{
+  "apiKey": "sk-this-bots-own-key"
+}
+
+### Which rung would answer for this bot — its own, or the platform default
+GET {{host}}/admin/bots/1/model/credential
+Authorization: Bearer {{adminKey}}
+
+### Remove a bot's own credential (it falls back to the platform default)
+DELETE {{host}}/admin/bots/1/model/credential
+Authorization: Bearer {{adminKey}}
+
+### Remove the platform default
+DELETE {{host}}/admin/model/credential
+Authorization: Bearer {{adminKey}}
+
+### Point a bot at a model — the behavior keeps the prompt
+# Only "model" is required. Every limit left out falls back to the Model:Default* platform setting, and
+# leaving systemPrompt out means this bot's behavior supplies its own prompt with every request.
+PUT {{host}}/admin/bots/1/model
+Authorization: Bearer {{adminKey}}
+Content-Type: application/json
+
+{
+  "model": "gpt-4o-mini",
+  "temperature": 0.4,
+  "requestsPerMinute": 20,
+  "contextCharacterLimit": 8000,
+  "answerCharacterLimit": 2000,
+  "attemptTimeout": "00:01:00",
+  "totalBudget": "00:02:00",
+  "maxRetries": 3
+}
+
+### Take the prompt over — the behavior's is then discarded in full
+# Not merged, not appended: exactly one prompt reaches the provider. Send "systemPrompt": null (or blank)
+# to hand it straight back, with no restart and no re-upload.
+PUT {{host}}/admin/bots/1/model
+Authorization: Bearer {{adminKey}}
+Content-Type: application/json
+
+{
+  "model": "gpt-4o-mini",
+  "systemPrompt": "You are a concise assistant. Answer in at most three sentences."
+}
+
+### Read a bot's model configuration
+# Carries an "effective" block (the bot's overrides resolved over the platform defaults) and
+# "promptSource": "Operator" or "Behavior". When the behavior owns it there is no text to show — it is
+# composed while an update is being handled.
+GET {{host}}/admin/bots/1/model
+Authorization: Bearer {{adminKey}}
+
+### Remove a bot's model configuration
+# 409 while the bot's assigned behavior declares it cannot function without one.
+DELETE {{host}}/admin/bots/1/model
+Authorization: Bearer {{adminKey}}
+
+### Register a bot with its model in one call
+# Required when the behavior declares RequiresModelConfiguration — registration is refused without it,
+# and no bot is created.
+POST {{host}}/admin/bots
+Authorization: Bearer {{adminKey}}
+Content-Type: application/json
+
+{
+  "label": "Plant helper",
+  "behaviorKey": "ai-chat",
+  "token": "{{botToken}}",
+  "model": {
+    "model": "gpt-4o-mini"
+  }
+}
+
+### This bot's consumption for the current UTC month
+# requestCount counts provider ATTEMPTS (retries and failures included); the token figures are exactly
+# what the provider reported. A high count against near-zero tokens is a failing bot, not a busy one.
+GET {{host}}/admin/bots/1/model/usage
+Authorization: Bearer {{adminKey}}
+
+### Every bot's usage this month, including bots removed part-way through it
+# A list of per-bot records with no total, by design — an operator sums them.
+GET {{host}}/admin/model/usage
+Authorization: Bearer {{adminKey}}
